@@ -135,6 +135,27 @@ SCHEMA = {
 }
 
 
+BATCH_SYSTEM = SYSTEM_PROMPT.replace(
+    "zu genau einem Wertpapier sowie ein paar Kursdaten.",
+    "zu mehreren Wertpapieren (je Abschnitt eines) sowie ein paar Kursdaten.").replace(
+    "Antworte nur im vorgegebenen JSON-Format.",
+    "- Bewerte jedes Wertpapier für sich, nur anhand seiner eigenen Schlagzeilen; gib für jedes genau einen Eintrag "
+    "mit seinem Kürzel zurück.\nAntworte nur im vorgegebenen JSON-Format.")
+
+BATCH_SCHEMA = {
+    "type": "object",
+    "properties": {"items": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"symbol": {"type": "string"}, **SCHEMA["properties"]},
+        "required": ["symbol", *SCHEMA["required"]],
+        "additionalProperties": False}}},
+    "required": ["items"],
+    "additionalProperties": False,
+}
+BATCH_MAX = 20          # Werte je Claude-Aufruf
+EARLY_SHARE = 0.75      # ab 3/4 der Mindestpause mitbewerten, wenn ohnehin gefragt wird (bündelt auf ~1 Aufruf/Stunde)
+
+
 def _has_claude_credentials() -> bool:
     return bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"))
 
@@ -168,7 +189,10 @@ class NewsAnalyst:
         self.gemini = Gemini(cfg)
         if self.gemini.enabled:
             threading.Thread(target=self.gemini.discover, daemon=True, name="gemini-models").start()
-        if self.gemini.enabled:
+        if self.gemini.enabled and self.backend == "cli":
+            log.info("Nachrichten-Analyse: stündlich Claude (gesammelt, ein Aufruf für alle fälligen Werte), "
+                     "Gemini als Reserve (max. %d/Tag)", cfg.gemini_max_calls_per_day)
+        elif self.gemini.enabled:
             log.info("Nachrichten-Analyse: Gemini bevorzugt (max. %d/Tag), Claude als Reserve%s",
                      cfg.gemini_max_calls_per_day, "" if self.backend else " – nicht eingerichtet")
         elif not self.backend:
@@ -313,6 +337,61 @@ class NewsAnalyst:
             self.cache[symbol] = {"key": key, "ts": time.time(), "signal": asdict(signal)}
             CACHE_FILE.write_text(json.dumps(self.cache, indent=1))
         return signal
+
+    def _store(self, symbol: str, key: str, signal: NewsSignal) -> None:
+        with self._lock:
+            self.cache[symbol] = {"key": key, "ts": time.time(), "signal": asdict(signal)}
+            CACHE_FILE.write_text(json.dumps(self.cache, indent=1))
+
+    def analyze_batch(self, items: list[tuple[str, list[Headline], str, bool]]) -> dict[str, NewsSignal]:
+        """Stündliche Bewertung mit Claude: alle fälligen Werte in EINEM Aufruf (schont das Abo).
+        items: (Symbol, Schlagzeilen, Kurslage, force). Fällt Claude aus, je Wert wie bisher (Gemini, dann Wörterbuch)."""
+        out: dict[str, NewsSignal] = {}
+        due, early = [], []
+        for sym, hl, ctx, force in items:
+            if not hl:
+                out[sym] = NEUTRAL
+                continue
+            key = ",".join(sorted(h.id for h in hl))
+            cached = self.cache.get(sym)
+            if cached and not force:
+                age = time.time() - cached["ts"]
+                new = set(key.split(",")) - set(cached["key"].split(","))
+                little_new = len(new) < self.cfg.claude_new_headlines and age < self.cfg.claude_max_age_hours * 3600
+                if not new or little_new or age < self.cfg.claude_min_minutes * 60:
+                    out[sym] = NewsSignal(**cached["signal"])
+                    if new and not little_new and age >= EARLY_SHARE * self.cfg.claude_min_minutes * 60:
+                        early.append((sym, hl, ctx, force, key))
+                    continue
+            due.append((sym, hl, ctx, force, key))
+        if not due:
+            return out
+        batch = due + early
+        if self.backend == "cli" and self.claude_ok():
+            for i in range(0, len(batch), BATCH_MAX):
+                part = batch[i:i + BATCH_MAX]
+                prompt = "\n\n".join(f"### {sym}\n" + self._prompt(sym, hl, ctx) for sym, hl, ctx, _f, _k in part)
+                try:
+                    data = self.ask_claude_json(BATCH_SYSTEM, prompt, BATCH_SCHEMA, timeout=420)
+                except Exception as e:  # noqa: BLE001 – dann einzeln (Gemini/Wörterbuch)
+                    log.warning("Claude-Sammelbewertung (%d Werte) fehlgeschlagen: %s – bewerte einzeln", len(part), e)
+                    break
+                got = {str(x.get("symbol", "")).strip().upper(): x for x in data.get("items", []) if isinstance(x, dict)}
+                for sym, hl, _ctx, _f, key in part:
+                    x = got.get(sym.upper())
+                    if not x:
+                        continue
+                    try:
+                        sig = self._to_signal(x, len(hl))
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    self._store(sym, key, sig)
+                    out[sym] = sig
+                log.info("Claude-Sammelbewertung: %d von %d Werten bewertet", sum(1 for p in part if p[0] in got), len(part))
+        for sym, hl, ctx, force, _key in due:      # was Claude nicht bewertet hat: einzeln wie bisher
+            if sym not in out:
+                out[sym] = self.analyze(sym, hl, ctx, use_claude=True, force=force)
+        return out
 
     @staticmethod
     def _prompt(symbol: str, headlines: list[Headline], context: str) -> str:
