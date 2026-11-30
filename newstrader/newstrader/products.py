@@ -236,12 +236,43 @@ def value_eur(p: dict, underlying: float, fx: float) -> float | None:
     return round(f * _intrinsic(p, underlying) * fx, 4)
 
 
+TR_FRESH_MIN = 6   # so lange gilt ein Kurs von Trade Republic als aktuell
+
+
+def tr_fresh(p: dict, minutes: float = TR_FRESH_MIN) -> dict | None:
+    t = p.get("tr") or {}
+    if not t.get("price") or not t.get("time"):
+        return None
+    age = (datetime.now(timezone.utc) - datetime.fromisoformat(t["time"])).total_seconds() / 60
+    return t if age <= minutes else None
+
+
+def set_tr_price(isin: str, price: float, pre: float | None = None, cfg=None) -> dict | None:
+    """Echter Kurs von Trade Republic (Geldkurs = Verkaufswert). Eicht zugleich den Faktor neu – mit derselben
+    Basiswert-Quelle, die zwischen zwei TR-Abfragen bewertet, damit sich deren Fehler aufheben."""
+    p = get(isin)
+    if not p:
+        return None
+    upd = {"tr": {"price": float(price), "pre": float(pre) if pre else None,
+                  "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}}
+    u = _underlying_eur(p["underlying"], cfg) if p.get("underlying") else None
+    if u is not None and price > 0:
+        v = _intrinsic(p, u[0]) * u[1]
+        if v > 0:
+            upd["factor"] = float(price) / v
+    return register(isin, upd)
+
+
 def quote(sym: str, cfg=None):
-    """Quote wie bei Aktien (Preis in €) – oder None, wenn Schein unbekannt/kein Kurs."""
+    """Quote wie bei Aktien (Preis in €) – oder None, wenn Schein unbekannt/kein Kurs.
+    Frischer TR-Kurs zuerst; dazwischen aus dem Basiswert fortgeschrieben."""
     from .market import Quote
     p = get(sym)
     if not p or not p.get("underlying"):
         return None
+    t = tr_fresh(p)
+    if t and not p.get("knocked"):
+        return Quote(sym, t["price"], t["price"], "EUR", datetime.fromisoformat(t["time"]), "Trade Republic", True)
     u = _underlying_eur(p["underlying"], cfg)
     if u is None:
         return None
@@ -268,7 +299,10 @@ def closes(sym: str, period: str = "1y") -> pd.Series | None:
     fx = fx_rate(cur, "EUR") if cur != "EUR" else 1.0
     f = _factor(p)
     sign = 1 if p["direction"] == "long" else -1
-    return ((c - p["strike"]) * sign).clip(lower=0) * f * fx
+    out = ((c - p["strike"]) * sign).clip(lower=0) * f * fx
+    if p.get("since"):   # vor dem Kauf gab es den Schein (für dich) nicht – kein erfundener Verlauf
+        out = out[out.index >= pd.Timestamp(p["since"][:10])]
+    return out
 
 
 def history(sym: str, period: str, interval: str) -> pd.DataFrame:
@@ -284,4 +318,34 @@ def history(sym: str, period: str, interval: str) -> pd.DataFrame:
     cur = get_currency(p["underlying"])
     fx = fx_rate(cur, "EUR") if cur != "EUR" else 1.0
     sign = 1 if p["direction"] == "long" else -1
-    return pd.DataFrame({"Close": ((h["Close"] - p["strike"]) * sign).clip(lower=0) * _factor(p) * fx}, index=h.index)
+    out = pd.DataFrame({"Close": ((h["Close"] - p["strike"]) * sign).clip(lower=0) * _factor(p) * fx}, index=h.index)
+    if p.get("since"):
+        since = pd.Timestamp(p["since"])
+        idx = out.index.tz_convert("UTC") if out.index.tz is not None else out.index.tz_localize("UTC")
+        out = out[idx >= (since.tz_convert("UTC") if since.tz is not None else since.tz_localize("UTC")) - pd.Timedelta(minutes=30)]
+    return out
+
+
+def prev_close(sym: str) -> float | None:
+    """Schlusskurs des Scheins vom letzten Handelstag (von TR)."""
+    p = get(sym) or {}
+    return (p.get("tr") or {}).get("pre")
+
+
+def spec_stop_eur(sym: str, cfg=None) -> float | None:
+    """Stop-Marke des Scheins: sein Wert, wenn der Basiswert den Stop-Loss der Spekulation erreicht."""
+    p = get(sym)
+    if not p or not p.get("underlying"):
+        return None
+    try:
+        from . import spekulation
+        isin = sym[: -len(SUFFIX)]
+        h = next((h for h in reversed(spekulation.load().get("history", [])) if (h.get("ko") or {}).get("isin") == isin), None)
+    except Exception:  # noqa: BLE001
+        return None
+    if not h or not h.get("stop"):
+        return None
+    u = _underlying_eur(p["underlying"], cfg)
+    if u is None:
+        return None
+    return value_eur({**p, "knocked": None}, float(h["stop"]), u[1])

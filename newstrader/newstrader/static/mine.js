@@ -828,7 +828,7 @@ function createPortfolioView(opts) {
     const rules = { buy: STATE?.rules?.buy ?? 0.25, sell: STATE?.rules?.sell ?? -0.15, shorts: false };
     const item = (p) => {
       const open = openPos.has(p.symbol), pending = unconfirmed(p.symbol).length;
-      const below = p.price <= p.stop_level;
+      const below = p.stop_level != null && p.price <= p.stop_level;
       return `<div class="pos${open ? " open" : ""}" data-pos="${esc(p.symbol)}">
         <div class="pos-row">
           <div class="pos-l"><div class="pos-name">${esc(p.name)}${pending ? ' <span class="status warn">offen</span>' : ""}${below ? ' <span class="status bad">unter Stop</span>' : ""}</div>
@@ -839,7 +839,7 @@ function createPortfolioView(opts) {
         ${open ? `<div class="pos-detail">
           <div class="kv"><span>Einstand</span><b>${nf(2).format(p.avg_price)} €</b></div>
           <div class="kv"><span>Kurs</span><b><span class="dotsrc${p.stale ? " stale" : ""}"></span>${nf(2).format(p.price)} €</b></div>
-          <div class="kv"><span>Stop-Marke</span><b class="${below ? "down" : ""}">${nf(2).format(p.stop_level)} €</b></div>
+          <div class="kv"><span>Stop-Marke</span><b class="${below ? "down" : ""}">${p.stop_level != null ? nf(2).format(p.stop_level) + " €" : "–"}</b></div>
           <div class="kv"><span>Branche · Land</span><b>${esc(p.sector || "–")} · ${esc(p.country || "–")}</b></div>
           <div class="kv"><span>Bot-Signal</span>${p.signal == null ? "<b>–</b>" : scoreCell(p.signal, true, true, rules)}</div>
           ${p.signal_summary ? `<div class="reason" style="max-width:none;margin-top:6px">${esc(p.signal_summary)}</div>` : ""}
@@ -1180,7 +1180,7 @@ function createPortfolioView(opts) {
     const rows = ps.map((p) => {
       const rules = { buy: STATE?.rules?.buy ?? 0.25, sell: STATE?.rules?.sell ?? -0.15, shorts: false };
       const sig = p.signal == null ? "–" : scoreCell(p.signal, true, true, rules);
-      const belowStop = p.price <= p.stop_level;
+      const belowStop = p.stop_level != null && p.price <= p.stop_level;
       return `<tr title="${esc(p.signal_summary || "")}">
         <td><span class="sym">${esc(p.name)}</span><div class="name">${esc(p.symbol)}${p.sector ? " · " + esc(p.sector) : ""}</div></td>
         <td class="num">${nf(p.qty < 1 ? 4 : p.qty % 1 ? 3 : 0).format(p.qty)}</td>
@@ -1190,7 +1190,7 @@ function createPortfolioView(opts) {
         <td class="num" style="white-space:nowrap"><span class="wbar" style="width:${Math.round(share(p.value) / maxW * 46)}px"></span>${pct(share(p.value), 1, false)}</td>
         <td class="num ${cls(p.day_change)}">${pct(p.day_change, 1)}</td>
         <td class="num ${cls(p.pnl)}">${signedEur(p.pnl)}<div class="name ${cls(p.pnl)}">${pct(p.pnl_pct, 1)}</div></td>
-        <td class="num">${belowStop ? '<span class="status bad">' : ""}${nf(2).format(p.stop_level)} €${belowStop ? "</span>" : ""}</td>
+        <td class="num">${belowStop ? '<span class="status bad">' : ""}${p.stop_level != null ? nf(2).format(p.stop_level) + " €" : "–"}${belowStop ? "</span>" : ""}</td>
         <td>${sig}</td>${MODE === "model" ? `<td style="white-space:nowrap">${unconfirmed(p.symbol).length
           ? btn("✓ Bestätigen", `data-confirm-sym="${esc(p.symbol)}"`, true) : '<span class="status ok">bestätigt</span>'}</td>` : ""}</tr>`;
     }).join("");

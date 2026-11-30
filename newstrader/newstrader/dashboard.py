@@ -484,7 +484,11 @@ def make_handler(cfg: Config, in_process: bool):
             if path == "/api/pf/overview":
                 ov = ps.overview(cfg, cash, "model")
                 st = manager.style_of(state)
+                from . import products
                 for p_ in ov["positions"]:  # Stops des Musterdepots (Stil) statt der Alarm-Einstellungen
+                    if products.is_product(p_["symbol"]):   # Schein: Stop-Loss der Spekulation am Basiswert
+                        p_["stop_level"] = products.spec_stop_eur(p_["symbol"], cfg)
+                        continue
                     p_["stop_level"] = manager.stop_level(p_["avg_price"], p_["high_since_buy"], st)
                 ov["kpi"]["start_capital"] = state["start_capital"]
                 ov["kpi"]["since_start"] = ov["kpi"]["total"] / state["start_capital"] - 1

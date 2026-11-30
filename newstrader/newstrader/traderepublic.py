@@ -719,10 +719,132 @@ def identify_products(cfg: Config, candidates: dict[str, str | None], d: dict, s
     return found
 
 
+def _px(v) -> float | None:
+    if isinstance(v, dict):
+        v = v.get("price")
+    try:
+        return float(str(v).replace(",", ".")) if v not in (None, "") else None
+    except ValueError:
+        return None
+
+
+async def _product_tickers(api, isins: list[str], exchanges: dict[str, str]) -> dict[str, dict]:
+    """Echte Kurse der Scheine (Geld/Brief/Letzter/Vortag) über den TR-Ticker; Börse aus den Produktdaten."""
+    out = {}
+
+    async def one(fut, timeout=12.0):
+        sid = await fut
+        try:
+            return await asyncio.wait_for(api._recv_subscription(sid), timeout)
+        finally:
+            try:
+                await api.unsubscribe(sid)
+            except Exception:  # noqa: BLE001
+                pass
+    try:
+        for isin in isins:
+            exs = [exchanges[isin]] if exchanges.get(isin) else []
+            if not exs:
+                try:
+                    det = await one(api.instrument_details(isin))
+                    exs = [e for e in (det.get("exchangeIds") or []) if isinstance(e, str)]
+                except Exception as e:  # noqa: BLE001
+                    log.info("TR-Börsen für %s nicht abrufbar: %s", isin, e)
+                exs = exs or ["LSX"]
+            for ex in exs[:3]:
+                try:
+                    r = await one(api.ticker(isin, exchange=ex))
+                except Exception as e:  # noqa: BLE001
+                    log.info("TR-Kurs %s.%s nicht abrufbar: %s", isin, ex, e)
+                    continue
+                q = {"exchange": ex, "bid": _px(r.get("bid")), "ask": _px(r.get("ask")), "last": _px(r.get("last")),
+                     "pre": _px(r.get("pre"))}
+                if q["bid"] or q["last"]:
+                    out[isin] = q
+                    break
+    finally:
+        await api.close()
+    return out
+
+
+_ticker = {"running": False, "last": 0.0}
+TICKER_EVERY_S = 180
+
+
+def held_products() -> list[str]:
+    from . import products
+    hs = pf.compute_holdings(pf.load_txns("model"))
+    return [s[: -len(products.SUFFIX)] for s, h in hs.items() if h.qty > 0 and products.is_product(s)]
+
+
+def refresh_product_prices(cfg: Config, wait: bool = False) -> dict:
+    """Kurse der gehaltenen Scheine bei TR abfragen (blockiert nie den Abgleich: ist TR gerade belegt, später)."""
+    from . import products
+    isins = held_products()
+    if not isins or not _load().get("connected"):
+        return {}
+    if not _api_lock.acquire(blocking=wait):
+        return {}
+    try:
+        api = _api()
+        if not api.resume_websession():
+            return {}
+        reg = products.load()
+        quotes = asyncio.run(_product_tickers(api, isins, {i: (reg.get(i) or {}).get("exchange") for i in isins}))
+    except Exception as e:  # noqa: BLE001
+        log.warning("TR-Kurse der Scheine nicht abrufbar: %s", e)
+        return {}
+    finally:
+        _api_lock.release()
+        _ticker["last"] = time.time()
+    for isin, q in quotes.items():
+        price = q["bid"] or q["last"]
+        products.register(isin, {"exchange": q["exchange"]})
+        products.set_tr_price(isin, price, q.get("pre"), cfg)
+    missing = set(isins) - set(quotes)
+    if missing:
+        log.info("Kein TR-Kurs für %s – Wert wird aus dem Basiswert fortgeschrieben", ", ".join(sorted(missing)))
+    return quotes
+
+
+def maybe_refresh_products(cfg: Config) -> None:
+    """Aus der Bot-Schleife: alle 3 Min. (werktags 7:30–23 Uhr) die echten Scheinkurse holen."""
+    now = datetime.now(pf.BERLIN)
+    if _ticker["running"] or now.weekday() >= 5 or not (7.5 <= now.hour + now.minute / 60 < 23):
+        return
+    if time.time() - _ticker["last"] < TICKER_EVERY_S:
+        return
+    try:
+        if not held_products():
+            _ticker["last"] = time.time()
+            return
+    except Exception:  # noqa: BLE001
+        return
+    _ticker["running"] = True
+
+    def run():
+        try:
+            refresh_product_prices(cfg)
+        finally:
+            _ticker["running"] = False
+    threading.Thread(target=run, daemon=True, name="tr-ticker").start()
+
+
 def calibrate_products(cfg: Config, trades: list[dict], d: dict) -> None:
     """Faktor der Scheine an deinem echten TR-Kaufkurs eichen (einmal je Schein); ohne Kauf-Trade am Einstand."""
     from . import products
+    first_buy = {}
+    for t in pf.load_txns("model"):
+        if t.type == "buy" and products.is_product(t.symbol):
+            first_buy[t.symbol] = min(first_buy.get(t.symbol, t.date), t.date)
     for isin, p in products.load().items():
+        if p.get("underlying_isin") and p.get("underlying"):   # Basiswert in Echtzeit (Tradegate) bewerten
+            cfg.isins.setdefault(p["underlying"], p["underlying_isin"])
+        if not p.get("since"):
+            buys = sorted(t["time"] for t in trades if t.get("isin") == isin and t["side"] == "buy")
+            since = buys[0] if buys else first_buy.get(p.get("symbol"))
+            if since:
+                p = products.register(isin, {"since": since})
         if p.get("factor") or not p.get("underlying"):
             if p.get("name"):
                 cfg.names.setdefault(p["symbol"], p["name"])
@@ -853,6 +975,8 @@ def _sync_once(cfg: Config, notify, d: dict) -> None:
         d["changes"] = {"time": d["last"], "report": rep}
     if tr_holdings is not None:
         d["compare"] = compare_holdings(cfg, tr_holdings, d["symbols"])
+    if any(rep_isin in d["symbols"] and d["symbols"][rep_isin].endswith(".KO") for rep_isin in (tr_holdings or {})):
+        _ticker["last"] = 0.0   # neue/gehaltene Scheine: echten Kurs gleich nach dem Abgleich holen
     text = _summary(rep)
     if text and notify and (rep["matched"] or rep["corrected"] or rep["new"] or rep["dividends"] or rep["imported"]):
         notify(cfg, "Trade Republic abgeglichen", text)
@@ -861,6 +985,10 @@ def _sync_once(cfg: Config, notify, d: dict) -> None:
 
 def maybe_sync(cfg: Config, notify) -> None:
     """Aus der Bot-Schleife (jede Minute): im Hintergrund abgleichen, wenn es Zeit ist."""
+    try:
+        maybe_refresh_products(cfg)
+    except Exception:  # noqa: BLE001
+        log.exception("Scheinkurse")
     if _sync["running"]:
         return
     d = _load()

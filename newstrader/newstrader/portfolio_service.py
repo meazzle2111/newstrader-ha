@@ -104,6 +104,9 @@ def live_price(cfg: Config, sym: str) -> tuple[float | None, str, bool]:
 
 def prev_close_eur(cfg: Config, sym: str) -> float | None:
     """Schlusskurs des letzten Handelstags vor heute (für die Tagesveränderung)."""
+    from . import products
+    if products.is_product(sym):
+        return products.prev_close(sym)
     closes = get_daily_closes(sym)
     if closes is None or closes.empty:
         return None
