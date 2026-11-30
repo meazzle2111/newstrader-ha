@@ -565,6 +565,8 @@ def plan_holistic(cfg: Config, positions: list[dict], signals: dict[str, dict], 
     total = cash + sum(h["qty"] * h["price"] for h in held.values())
     if total <= 0:
         return []
+    from . import products   # Hebelscheine zählen zum Depotwert, werden aber nicht nach Signalen umgeschichtet
+    held = {s: h for s, h in held.items() if not products.is_product(s)}
     sig = {s: {"score": v["score"], "tradable": v.get("tradable"), "checked": checked(v)} for s, v in signals.items()
            if v.get("price") and (s in held or s not in blocked)}
     # Kandidaten begrenzen: Bestand + die 25 stärksten geprüften Signale (Branchen/Schwankung nur für diese laden)
@@ -617,7 +619,13 @@ def decide(cfg: Config, notify, names: dict, prices: dict[str, float], key: str)
     now = datetime.now(timezone.utc)
     signals = signals_from_cycle()
     positions, _ = positions_now(cfg, {s: v["price"] for s, v in signals.items()})
+    from . import products
+    from .market import get_quote
     for p in positions:
+        if products.is_product(p["symbol"]):   # Schein: Wert aus dem Basiswert (ausgeknockt = 0)
+            q = get_quote(p["symbol"], cfg.base_currency, cfg)
+            p["price"] = q.price if q else p["avg_price"]
+            continue
         p["price"] = p["price"] or prices.get(p["symbol"]) or p["avg_price"]
     cash = cash_of(state["start_capital"], pf.load_txns("model"))
     plan = plan_holistic(cfg, positions, signals, cash, st, state, names, now)
@@ -647,7 +655,9 @@ def tick(cfg: Config, notify, names: dict, live_prices) -> list[dict]:
     prices = live_prices([p["symbol"] for p in positions])
     for p in positions:
         p["price"] = prices.get(p["symbol"])
-    acts = _execute(cfg, plan_stops(positions, prices, st, names, now), notify)
+    from . import products   # Hebelscheine: Stop/Ziel überwacht die Spekulation (am Basiswert), nicht der Prozent-Stop
+    acts = _execute(cfg, plan_stops([p for p in positions if not products.is_product(p["symbol"])], prices, st, names, now),
+                    notify)
     slot = due_slot(cfg, state, now)
     if slot:
         acts += decide(cfg, notify, names, prices, slot)

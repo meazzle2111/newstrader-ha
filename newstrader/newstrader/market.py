@@ -59,6 +59,8 @@ def get_currency(symbol: str) -> str:
     """Handelswährung – meist aus der Endung ablesbar (spart eine Yahoo-Anfrage pro Wert)."""
     if symbol in _currency_cache:
         return _currency_cache[symbol]
+    if symbol.endswith(".KO"):   # Hebelschein (products.py): bei TR in € gehandelt
+        return "EUR"
     cur = {"^GDAXI": "EUR", "^MDAXI": "EUR", "^STOXX50E": "EUR", "^TECDAX": "EUR"}.get(symbol)
     cur = cur or next((c for suf, c in SUFFIX_CURRENCY.items() if symbol.endswith(suf)), None)
     if cur is None and "." not in symbol and "-" not in symbol and "=" not in symbol:
@@ -153,6 +155,13 @@ def fx_history(currency: str, base: str, period: str) -> pd.Series | None:
 # --------------------------------------------------------------------------- Kurse
 def get_quote(symbol: str, base: str, cfg=None) -> Quote | None:
     """Echtzeitkurs (Tradegate/Kraken), sonst letzter Yahoo-Kurs (Xetra ca. 15 Min. verzögert)."""
+    if symbol.endswith(".KO"):   # Hebelschein: Wert aus dem Basiswert (products.py)
+        from . import products
+        try:
+            return products.quote(symbol, cfg)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Schein %s nicht bewertbar: %s", symbol, e)
+            return None
     if cfg is not None:
         from .realtime import get_live_quote, has_realtime
         if has_realtime(cfg, symbol):
@@ -186,6 +195,13 @@ def get_daily_closes(symbol: str, period: str = "1y", max_age_minutes: float = 1
 
     Fällt Yahoo aus, werden die zuletzt geladenen Daten weiterverwendet – auch über einen Neustart hinweg.
     """
+    if symbol.endswith(".KO"):   # Hebelschein: aus dem Basiswert (products.py)
+        from . import products
+        try:
+            return products.closes(symbol, period)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Schein-Historie %s: %s", symbol, e)
+            return None
     with _closes_lock:
         hit = _closes_cache.get(symbol)
     if hit and time.time() - hit[0] < max_age_minutes * 60:

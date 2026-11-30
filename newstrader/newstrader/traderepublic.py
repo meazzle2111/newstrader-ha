@@ -293,6 +293,10 @@ def parse_event(e: dict) -> dict | None:
 def resolve_symbol(cfg: Config, isin: str, known: dict, prefer: set[str], symbol_ok) -> str | None:
     if isin in known:
         return known[isin]
+    from . import products
+    ps = products.known_symbol(isin)
+    if ps:
+        return ps
     if isin in CRYPTO_ISINS:
         return CRYPTO_ISINS[isin]
     cands = [s for s, i in cfg.isins.items() if i == isin]
@@ -644,6 +648,98 @@ def compare_holdings(cfg: Config, tr_holdings: dict[str, float], symbols: dict[s
             "diff": sum(1 for r in rows if not r["ok"] and not r["pending"]), "time": datetime.now(timezone.utc).isoformat(timespec="seconds")}
 
 
+async def _instrument_details(api, isins: list[str]) -> dict[str, dict]:
+    out = {}
+    try:
+        for isin in isins:
+            try:
+                sid = await api.instrument_details(isin)
+                try:
+                    out[isin] = await asyncio.wait_for(api._recv_subscription(sid), 15)
+                finally:
+                    try:
+                        await api.unsubscribe(sid)
+                    except Exception:  # noqa: BLE001
+                        pass
+            except Exception as e:  # noqa: BLE001
+                log.info("TR-Produktdaten %s nicht abrufbar: %s", isin, e)
+    finally:
+        await api.close()
+    return out
+
+
+def identify_products(cfg: Config, candidates: dict[str, str | None], d: dict, symbol_ok) -> dict[str, str]:
+    """Unbekannte ISINs als Hebelschein erkennen: erst aus dem Spekulations-Vorschlag, sonst aus den TR-Produktdaten.
+    Gibt ISIN -> Kürzel (<ISIN>.KO) zurück und trägt es in d["symbols"] ein."""
+    from . import products
+    found: dict[str, str] = {}
+    ask_tr = []
+    tried = d.setdefault("not_product", {})
+    today = datetime.now(timezone.utc).date().isoformat()
+    for isin, title in candidates.items():
+        info = products.from_spec(isin)
+        if info:
+            p = products.register(isin, info)
+            found[isin] = p["symbol"]
+        elif tried.get(isin) != today:
+            ask_tr.append(isin)
+    if ask_tr:
+        try:
+            with _api_lock:
+                api = _api()
+                raws = asyncio.run(_instrument_details(api, ask_tr[:6])) if api.resume_websession() else {}
+        except Exception as e:  # noqa: BLE001
+            log.warning("TR-Produktdaten nicht abrufbar: %s", e)
+            raws = {}
+        for isin in ask_tr[:6]:
+            info = None
+            if raws.get(isin) is not None:
+                try:
+                    info = products.from_tr_details(
+                        raws[isin], lambda u: resolve_symbol(cfg, u, d["symbols"], set(), symbol_ok))
+                except Exception as e:  # noqa: BLE001
+                    log.warning("TR-Produktdaten %s nicht lesbar: %s", isin, e)
+            if info:
+                if not info.get("name") and candidates.get(isin):
+                    info["name"] = candidates[isin]
+                p = products.register(isin, info)
+                found[isin] = p["symbol"]
+            else:
+                tried[isin] = today
+                if raws.get(isin) is not None:
+                    log.info("ISIN %s ist kein erkennbarer Hebelschein: %s", isin, json.dumps(raws[isin], default=str)[:600])
+    for isin, sym in found.items():
+        d["symbols"][isin] = sym
+        tried.pop(isin, None)
+        p = products.get(isin) or {}
+        if p.get("name"):
+            cfg.names[sym] = p["name"]
+        log.info("Hebelschein erkannt: %s -> %s (Basiswert %s, %s, Basispreis %s, Quelle %s)", isin, sym,
+                 p.get("underlying"), p.get("direction"), p.get("strike"), p.get("source"))
+    return found
+
+
+def calibrate_products(cfg: Config, trades: list[dict], d: dict) -> None:
+    """Faktor der Scheine an deinem echten TR-Kaufkurs eichen (einmal je Schein); ohne Kauf-Trade am Einstand."""
+    from . import products
+    for isin, p in products.load().items():
+        if p.get("factor") or not p.get("underlying"):
+            if p.get("name"):
+                cfg.names.setdefault(p["symbol"], p["name"])
+            continue
+        buys = sorted((t for t in trades if t.get("isin") == isin and t["side"] == "buy" and t.get("price")),
+                      key=lambda t: t["time"])
+        try:
+            if buys:
+                products.calibrate(isin, buys[-1]["price"], datetime.fromisoformat(buys[-1]["time"]), cfg)
+            elif _AVG.get(isin):
+                products.calibrate(isin, _AVG[isin], None, cfg)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Schein %s nicht eichbar: %s", isin, e)
+        if p.get("name"):
+            cfg.names.setdefault(p["symbol"], p["name"])
+
+
 def _summary(rep: dict) -> str:
     parts = []
     if rep["matched"]:
@@ -731,6 +827,17 @@ def _sync_once(cfg: Config, notify, d: dict) -> None:
             tr["symbol"] = resolve_symbol(cfg, tr["isin"], d["symbols"], held, symbol_ok)
             if tr["symbol"]:
                 d["symbols"][tr["isin"]] = tr["symbol"]
+    # Hebelscheine (kein Yahoo-Kurs): erkennen, eintragen und am echten Kaufkurs eichen
+    candidates = {tr["isin"]: tr.get("name") for tr in trades
+                  if tr.get("isin") and tr["side"] != "unknown" and not tr.get("symbol")}
+    for isin in (tr_holdings or {}):
+        if isin not in d["symbols"] and isin not in candidates and not any(i == isin for i in cfg.isins.values()):
+            candidates[isin] = None
+    found = identify_products(cfg, candidates, d, symbol_ok)
+    for tr in trades:
+        if tr.get("isin") in found and not tr.get("symbol"):
+            tr["symbol"] = found[tr["isin"]]
+    calibrate_products(cfg, trades, d)
     rep = reconcile(cfg, trades, d["done"], symbol_ok)
     if tr_holdings is not None:
         from .portfolio_service import live_price

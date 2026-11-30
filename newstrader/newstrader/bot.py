@@ -359,7 +359,8 @@ def close_legacy_positions(broker: PaperBroker, snaps: dict) -> int:
 
 def run_once(cfg: Config, broker: PaperBroker, analyst: NewsAnalyst) -> None:
     from . import portfolio as pf
-    model_held = {s for s, h in pf.compute_holdings(pf.load_txns("model")).items() if h.qty > 0}
+    from . import products   # Hebelscheine: keine eigenen Nachrichten/Signale – ihr Basiswert zählt
+    model_held = {s for s, h in pf.compute_holdings(pf.load_txns("model")).items() if h.qty > 0 and not products.is_product(s)}
     # Claude liest zuerst die Nachrichten zu allem, was in einem der Depots liegt
     snaps, extra = collect(cfg, analyst, set(broker.positions) | model_held)
     if not snaps:

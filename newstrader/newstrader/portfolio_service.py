@@ -60,6 +60,10 @@ def _period_for(start: str) -> str:
 
 def history_eur(cfg: Config, sym: str, period: str) -> pd.Series | None:
     """Tagesschlusskurse in € (Fremdwährung mit dem jeweiligen Tageskurs umgerechnet), 30 Min. zwischengespeichert."""
+    from . import products
+    if products.is_product(sym):
+        return products.closes(sym, period)
+
     def load():
         try:
             h = yf.Ticker(sym).history(period=period, interval="1d")
@@ -148,6 +152,12 @@ def _fetch_meta(cfg: Config, symbols: list[str]) -> None:
         meta = _load_meta()
         for s in symbols:
             if s in meta:
+                continue
+            from . import products
+            if products.is_product(s):
+                p = products.get(s) or {}
+                meta[s] = {"name": cfg.names.get(s) or p.get("name") or s, "sector": "Hebelschein",
+                           "country": None, "currency": "EUR"}
                 continue
             try:
                 info = yf.Ticker(s).info or {}

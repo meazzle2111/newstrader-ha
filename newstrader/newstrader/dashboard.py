@@ -152,7 +152,7 @@ def _price_series(cfg: Config, symbol: str, rng: str) -> list[list]:
     if rng == "1T":  # Tagesverlauf direkt aus den Tradegate-Umsätzen (Echtzeit statt ~15 Min. Verzögerung)
         from .realtime import tradegate_intraday
         isin = cfg.isins.get(symbol)
-        if isin and not symbol.endswith(("-EUR", "-USD")):
+        if isin and not symbol.endswith(("-EUR", "-USD", ".KO")):
             rows = tradegate_intraday(isin)
             if rows and len(rows) >= 2:
                 out, last_min = [], None   # je Minute der letzte Kurs
@@ -169,9 +169,14 @@ def _price_series(cfg: Config, symbol: str, rng: str) -> list[list]:
         if hit and time.time() - hit[0] < 120:
             return hit[1]
     period, interval = RANGES.get(rng, RANGES["5T"])
-    hist = yf.Ticker(symbol).history(period=period, interval=interval)
+    from . import products
+    if products.is_product(symbol):   # Hebelschein: Verlauf aus dem Basiswert
+        src = lambda p, i: products.history(symbol, p, i)  # noqa: E731
+    else:
+        src = lambda p, i: yf.Ticker(symbol).history(period=p, interval=i)  # noqa: E731
+    hist = src(period, interval)
     if rng == "1T" and hist.empty:
-        hist = yf.Ticker(symbol).history(period="5d", interval="5m")
+        hist = src("5d", "5m")
     rate = fx_rate(get_currency(symbol), cfg.base_currency)  # aktueller Kurs – für die Anzeige genau genug
     rows = [[ts.to_pydatetime().astimezone(timezone.utc).isoformat(timespec="seconds"), round(float(c) * rate, 6)]
             for ts, c in hist["Close"].dropna().items()]
