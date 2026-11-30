@@ -209,21 +209,23 @@ def collect(cfg: Config, analyst: NewsAnalyst, held: set[str] | None = None
         # Zocker-Kandidaten (Momentum): vor dem Kauf prüft die KI die Nachrichtenlage (Filter gegen klar schlechte News)
         chosen += [s for s in mom_cands if s in snaps and s not in chosen and open_now(s) and snaps[s].news_loaded]
 
-        def item(sym):
+        def deep(sym):
             hl = _headline_cache.get(sym, (0, []))[1]
             # Werte ohne Live-Kurs (z. B. vom Handel ausgesetzt) haben keinen Kontext aus Stufe 1
             base_ctx = contexts.get(sym) or f"letzter Schlusskurs {snaps[sym].price:.2f} EUR, kein aktueller Kurs"
             ctx = base_ctx + (f", ACHTUNG: Kurs {rapid[sym]:+.1%} in den letzten {cfg.rapid_window_minutes:.0f} Minuten"
                               if sym in rapid else "")
-            return sym, hl, ctx, sym in rapid
+            try:
+                return sym, analyst.analyze(sym, hl, ctx, use_claude=True, force=sym in rapid)
+            except Exception:  # noqa: BLE001 – ein einzelner Wert darf den Durchlauf nicht stoppen
+                log.exception("Analyse von %s fehlgeschlagen", sym)
+                return sym, None
 
         g0, c0 = analyst.gemini.today_calls(), analyst.today_calls()
-        try:   # stündliche Auswertung: Claude bewertet alle fälligen Werte in einem Aufruf
-            for sym, news in analyst.analyze_batch([item(s) for s in chosen]).items():
-                if news is not None and sym in snaps:
+        with ThreadPoolExecutor(max(1, cfg.claude_parallel)) as ex:
+            for sym, news in ex.map(deep, chosen):
+                if news is not None:
                     snaps[sym].news = news
-        except Exception:  # noqa: BLE001 – die Auswertung darf den Durchlauf nicht stoppen
-            log.exception("Nachrichtenbewertung fehlgeschlagen")
         new_calls = (analyst.gemini.today_calls() - g0, analyst.today_calls() - c0)
         for s in chosen:
             extra.setdefault(s, {})["claude_checked"] = True
@@ -544,6 +546,7 @@ def run_forever(cfg: Config, stop: threading.Event | None = None) -> None:
                         spekulation.tick(cfg, notify, analyst)    # Spekulativer Hebel-Vorschlag (wenn eingeschaltet)
                         from . import review
                         review.tick(cfg, analyst, notify)         # Mo–Fr 8:30: KI-Durchsicht des ganzen Depots
+                        review.tick_claude(cfg, analyst, notify)  # Mo–Fr stündlich 9–21 Uhr: zusätzlich Claude
                         from . import pf_learning
                         pf_learning.tick(cfg)                     # abends: Empfehlungen auswerten (Lernen)
                     except Exception:

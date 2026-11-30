@@ -628,8 +628,8 @@ function createPortfolioView(opts) {
 
   // ------------------------------------------------------------------ Heute: Marktlage + KI-Durchsicht
   function todayCard() {
-    const reg = PF.state?.regime, rev = PF.state?.review;
-    if (!reg && !rev) return "";
+    const reg = PF.state?.regime, rev = PF.state?.review, rc = PF.state?.review_claude;
+    if (!reg && !rev && !rc) return "";
     const today = new Date().toISOString().slice(0, 10);
     const fresh = rev && rev.day === today && !rev.error;
     const flagged = fresh ? (rev.positions || []).filter((p) => p.view !== "halten") : [];
@@ -642,7 +642,22 @@ function createPortfolioView(opts) {
           <div class="name" style="margin-top:-4px">${esc(p.reason)}</div>`).join("")}
         ${(rev.risks || []).length ? `<div class="name">Risiken: ${rev.risks.map(esc).join(" · ")}</div>` : ""}`
         : `<div class="name">KI-Durchsicht des Depots kommt Mo–Fr um 8:30 Uhr${rev?.error ? ` (zuletzt fehlgeschlagen: ${esc(rev.error)})` : ""}.</div>`}
+      ${claudeReview(rc, today)}
     </div></section>`;
+  }
+
+  function claudeReview(rc, today) {
+    const fresh = rc && rc.day === today && !rc.error && rc.summary;
+    if (!fresh) {
+      return `<div class="name" style="border-top:1px solid var(--border);padding-top:8px">🧠 Claude schaut Mo–Fr stündlich von 9 bis 21 Uhr über das Depot${
+        rc?.day === today && rc?.error ? ` (um ${esc(rc.hour || "")} fehlgeschlagen: ${esc(rc.error)})` : ""}.</div>`;
+    }
+    const flagged = (rc.positions || []).filter((p) => p.view !== "halten");
+    return `<div style="border-top:1px solid var(--border);padding-top:8px;font-size:13.5px;line-height:1.5">🧠 ${esc(rc.summary)}
+        <span class="name">(Claude, ${esc(rc.hour || "")})</span></div>
+      ${flagged.map((p) => `<div class="kv"><span>${esc(p.symbol)}</span><b class="${p.view === "verkaufen" ? "down" : ""}">${esc(p.view)}</b></div>
+        <div class="name" style="margin-top:-4px">${esc(p.reason)}</div>`).join("")}
+      ${(rc.risks || []).length ? `<div class="name">Risiken: ${rc.risks.map(esc).join(" · ")}</div>` : ""}`;
   }
 
 

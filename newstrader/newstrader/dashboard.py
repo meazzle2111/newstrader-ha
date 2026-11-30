@@ -467,6 +467,7 @@ def make_handler(cfg: Config, in_process: bool):
                     "cash_plan": manager.cash_plan_view(state),
                     "rejected": __import__("newstrader.pruefung", fromlist=["recent_rejected"]).recent_rejected(7),
                     "review": __import__("newstrader.review", fromlist=["load"]).load() or None,
+                    "review_claude": __import__("newstrader.review", fromlist=["load_claude"]).load_claude() or None,
                     "pf_learning": __import__("newstrader.pf_learning", fromlist=["summary"]).summary(),
                     "weekday": now.weekday()})
             if path == "/api/pf/tr/derivatives":  # Diagnose: welche Hebelprodukte findet TR zu einer ISIN?
